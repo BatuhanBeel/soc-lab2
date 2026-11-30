@@ -54,6 +54,8 @@
 
 // BLUE LED blinking and it follows the pwm signal
 #define LED_BLUE LED6
+ // Sends a string literal to the pc. sizeof counts the final '\0', so we remove it.
+#define SEND_TEXT(msg)  CDC_Transmit_FS((uint8_t *)(msg), sizeof(msg) - 1)
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -75,9 +77,14 @@ volatile uint8_t isr_flags = 0;
 // Commands that we will receive from the PC
 const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Change the frequency
 const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
+const uint8_t COMMAND_LED_PWM[] = "ledpwm"; // LED blink follows the pwm
+const uint8_t COMMAND_LED_MAN[] = "ledman"; // LED blink is controlled by commands
+const uint8_t COMMAND_LED_ON[]  = "ledon";  // Turn the LED blink on
+const uint8_t COMMAND_LED_OFF[] = "ledoff"; // Turn the LED blink off
 
 // Buffer for command
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
+static uint8_t led_pwm_mode = 1; // 1: LED blink follows the pwm signal, 0: manual mode (commands and button)
 
 // Audio buffer
 int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
@@ -285,7 +292,30 @@ void handle_new_line()
   {
     go_to_stop();
   }
+  else if (memcmp(line_ready_buffer, COMMAND_LED_PWM, sizeof(COMMAND_LED_PWM)) == 0)
+  {
+    led_pwm_mode = 1;
+    SEND_TEXT("LED_BLUE in PWM mode\r\n");
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_LED_MAN, sizeof(COMMAND_LED_MAN)) == 0)
+  {
+    led_pwm_mode = 0;
+    SEND_TEXT("LED_BLUE in manual mode (off)\r\n");
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_LED_ON, sizeof(COMMAND_LED_ON)) == 0)
+  {
+    // ledon and ledoff only make sense in manual mode, so they switch to it
+    led_pwm_mode = 0;
+    BSP_LED_On(LED_BLUE);
+    SEND_TEXT("LED_BLUE on (manual mode)\r\n");
+  }
 
+  else if (memcmp(line_ready_buffer, COMMAND_LED_OFF, sizeof(COMMAND_LED_OFF)) == 0)
+  {
+    led_pwm_mode = 0;
+    BSP_LED_Off(LED_BLUE);
+    SEND_TEXT("LED_BLUE off (manual mode)\r\n");
+  }
   else
   {
     // If we receive an unknown command, we send an error message back to the PC
@@ -299,7 +329,7 @@ void handle_new_line()
 */
 void handle_timer10()
 {
-  BSP_LED_Toggle(LED_BLUE);
+  if(led_pwm_mode) BSP_LED_Toggle(LED_BLUE);
 }
 
 void init_codec_and_play()
