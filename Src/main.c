@@ -50,8 +50,10 @@
 #define SLOW_SIN_FREQ 500
 
 #define SAMPLING_RATE 48000
-#define AUDIO_BUFFER_LENGTH SAMPLING_RATE / SLOW_SIN_FREQ
+#define AUDIO_BUFFER_LENGTH (SAMPLING_RATE / SLOW_SIN_FREQ)
 
+// BLUE LED blinking and it follows the pwm signal
+#define LED_BLUE LED6
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -64,7 +66,7 @@
 /* USER CODE BEGIN PV */
 const uint8_t ISR_FLAG_RX    = 0x01;  // Received data
 const uint8_t ISR_FLAG_TIM10 = 0x02;  // Timer 10 Period elapsed
-const uint8_t ISR_FLAG_TIM11 = 0x04;  // Timer 10 Period elapsed
+const uint8_t ISR_FLAG_TIM11 = 0x04;  // Timer 11 Period elapsed
 
 // This is the only variable that we will modify both in the ISR and in the main loop
 // It has to be declared volatile to prevent the compiler from optimizing it out.
@@ -88,6 +90,7 @@ void SystemClock_Config(void);
 
 // Interrupt handlers
 void handle_new_line();
+void handle_timer10();
 
 // Commands
 void go_to_stop();
@@ -140,7 +143,8 @@ int main(void)
   MX_TIM10_Init();
   MX_TIM11_Init();
   /* USER CODE BEGIN 2 */
-
+  BSP_LED_Init(LED_BLUE);
+  HAL_TIM_Base_Start_IT(&htim10);
 
   /* USER CODE END 2 */
 
@@ -160,6 +164,11 @@ int main(void)
     {
       isr_flags &= ~ISR_FLAG_RX;
       handle_new_line();
+    }
+    if (isr_flags & ISR_FLAG_TIM10)
+    {
+      isr_flags &= ~ISR_FLAG_TIM10;
+      handle_timer10();
     }
     /* USER CODE END WHILE */
 
@@ -284,6 +293,15 @@ void handle_new_line()
   }
 }
 
+/** 
+* @brief Handle timer 10 elapsed, toggle the LED_BLUE
+* @retval None  
+*/
+void handle_timer10()
+{
+  BSP_LED_Toggle(LED_BLUE);
+}
+
 void init_codec_and_play()
 {
   cs43l22_init();
@@ -326,6 +344,15 @@ void go_to_stop()
   MX_I2S3_Init();
 
   init_codec_and_play();
+}
+
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if(htim->Instance == htim10.Instance) {
+    isr_flags |= ISR_FLAG_TIM10;  
+  } else if (htim->Instance == htim11.Instance) {
+    isr_flags |= ISR_FLAG_TIM11;
+  }
 }
 
 /* USER CODE END 4 */
