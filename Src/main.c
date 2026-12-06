@@ -45,12 +45,17 @@
 /* USER CODE BEGIN PD */
 #define LINE_BUFFER_SIZE 256
 
-// macros to define the sine signal
-#define FAST_SIN_FREQ 1000
-#define SLOW_SIN_FREQ 500
+// real sample rate of the I2S (48 kHz was requested in CubeMX, the clock dividers give 46.875 kHz)
+#define AUDIO_FS_HZ          46875
+#define AUDIO_MAX_FRAMES     240     // size of the DMA buffer in stereo frames
+#define AUDIO_AMPLITUDE      10000   // sine amplitude, the maximum would be 32767
+#define PWM_TO_AUDIO_FACTOR  1000    // 1 Hz of pwm -> 1 kHz of audio
+#define TICKS_PER_SECOND     10000   // timer ticks of 0.1 ms in one second
 
-#define SAMPLING_RATE 48000
-#define AUDIO_BUFFER_LENGTH (SAMPLING_RATE / SLOW_SIN_FREQ)
+// M_PI is not always defined by math.h
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
 // BLUE LED blinking and it follows the pwm signal
 #define LED_BLUE LED6
@@ -92,6 +97,8 @@ const uint8_t COMMAND_LED_MAN[] = "ledman"; // LED blink is controlled by comman
 const uint8_t COMMAND_LED_ON[]  = "ledon";  // Turn the LED blink on
 const uint8_t COMMAND_LED_OFF[] = "ledoff"; // Turn the LED blink off
 const uint8_t COMMAND_PWM_MAN[] = "pwmman"; // Set the pwm period with the user button
+const uint8_t COMMAND_MUTE[]    = "mute";   // Mute the audio
+const uint8_t COMMAND_UNMUTE[]  = "unmute"; // Un-mute the audio
 
 // Buffer for command
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
@@ -120,8 +127,10 @@ static volatile uint32_t btn_hold_ticks = 0;   // how long it was held, in ticks
 static uint8_t pwmman_waiting = 0;    // command received, waiting for the button
 static uint8_t pwmman_measuring = 0;  // button pressed, waiting for the release
 
-// Audio buffer
-int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
+// Audio buffer, stereo (left and right samples), so 2 values for each frame
+int16_t buffer_audio[2 * AUDIO_MAX_FRAMES];
+static uint8_t audio_muted = 0;
+
 
 /* USER CODE END PV */
 
@@ -138,7 +147,10 @@ static void change_freq(void);
 static void change_dut(void);
 void handle_button_press();
 void handle_button_release();
-
+static uint32_t audio_tone_hz(void);
+static uint32_t audio_fill_table(uint32_t tone_hz);
+static void audio_start(void);
+static void audio_update(void);
 // Commands
 void go_to_stop();
 
@@ -193,9 +205,11 @@ int main(void)
   BSP_LED_Init(LED_BLUE);
   pwm_start();
 
-   // timer 2 is a free running 32 bit counter, we use it to timestamp the button edges
+  // timer 2 is a free running 32 bit counter, we use it to timestamp the button edges
   HAL_TIM_Base_Start(&htim2);
 
+  // start the audio codec and play the sine for the default pwm frequency
+  init_codec_and_play();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -382,6 +396,18 @@ void handle_new_line()
     pwmman_measuring = 0;
     SEND_TEXT("Hold the user button, the time will be the PWM period\r\n");
   }
+  else if (memcmp(line_ready_buffer, COMMAND_MUTE, sizeof(COMMAND_MUTE)) == 0)
+  {
+    audio_muted = 1;
+    cs43l22_mute();
+    SEND_TEXT("Audio muted\r\n");
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_UNMUTE, sizeof(COMMAND_UNMUTE)) == 0)
+  {
+    audio_muted = 0;
+    cs43l22_unmute();
+    SEND_TEXT("Audio un-muted\r\n");
+  }
   else
   {
     // If we receive an unknown command, we send an error message back to the PC
@@ -413,7 +439,7 @@ static void pwm_start(void)
   HAL_TIM_Base_Stop_IT(&htim10);
   pwm_phase_high = 1;
   BSP_LED_On(LED_BLUE);
-  __HAL_TIM_SET_AUTORELOAD(&htim10, high -1);
+  __HAL_TIM_SET_AUTORELOAD(&htim10, high - 1);
   __HAL_TIM_SET_COUNTER(&htim10, 0);
   // clear the update flag, otherwise we get an interrupt as soon as we enable it
   __HAL_TIM_CLEAR_FLAG(&htim10, TIM_FLAG_UPDATE);
@@ -426,8 +452,11 @@ static void change_freq(void)
     // next value of the table, after the last one we go back to the first.
     frequency_state_index = (frequency_state_index + 1) % TABLE_SIZE(pwm_period_table);
     pwm_period_ticks = pwm_period_table[frequency_state_index];
-    
-    if (led_pwm_mode) 
+
+    // the tone follows the pwm frequency
+    audio_update();
+
+    if (led_pwm_mode)
     {
       pwm_start();
     }
@@ -446,9 +475,9 @@ static void change_dut(void)
     SEND_TEXT("PWM duty cycle changed\r\n");
 }
 
-/** 
-* @brief Handle timer 10 elapsed, toggle the LED_BLUE
-* @retval None  
+/**
+* @brief Timer 10 elapsed: switch between the high and the low part of the pwm
+* @retval None
 */
 void handle_timer10()
 {
@@ -477,13 +506,8 @@ void handle_timer10()
 void init_codec_and_play()
 {
   cs43l22_init();
-  // sine signal
-  for(int i = 0; i < AUDIO_BUFFER_LENGTH;i++)
-  {
-    buffer_audio[2 * i] = 10000 * sin(2 * 3.14 * SLOW_SIN_FREQ * i / SAMPLING_RATE);
-    buffer_audio[2 * i + 1] = 10000 * sin(2 * 3.14 * SLOW_SIN_FREQ * i / SAMPLING_RATE);
-  }
-  cs43l22_play(buffer_audio, 2 * AUDIO_BUFFER_LENGTH);
+  // the sine is made for the current pwm frequency
+  audio_start();
 }
 
 /**
@@ -604,12 +628,63 @@ void handle_button_release()
     pwmman_measuring = 0;
 
     pwm_period_ticks = period;
+
+    // the tone follows the pwm frequency
+    audio_update();
+
     if (led_pwm_mode)
     {
       pwm_start();
     }
     SEND_TEXT("PWM period set from the button\r\n");
   }
+}
+
+// Frequency of the audio tone for the current pwm period: 1 Hz of pwm = 1 kHz of audio,
+// so tone = 1000 / period in seconds.
+static uint32_t audio_tone_hz(void)
+{
+  return PWM_TO_AUDIO_FACTOR * TICKS_PER_SECOND / pwm_period_ticks;
+}
+
+// Fill buffer_audio with one period of a stereo sine and return the number of frames.
+// The DMA plays the buffer in a loop, and one whole period fits exactly, so there is
+// no click when it restarts. The number of frames is a whole number, so the tone can
+// be a little off (1 kHz gives about 1019 Hz), which is hard to notice by ear.
+static uint32_t audio_fill_table(uint32_t tone_hz)
+{
+  uint32_t frames = AUDIO_FS_HZ / tone_hz;
+
+  for (uint32_t k = 0; k < frames; k++)
+  {
+
+    int16_t sample = (int16_t)(AUDIO_AMPLITUDE * sin(2.0 * M_PI * k / frames));
+    buffer_audio[2 * k] = sample;      // left
+    buffer_audio[2 * k + 1] = sample;  // right
+  }
+  return frames;
+}
+
+// Build the sine for the current pwm frequency and start the DMA playback (circular
+// mode), keeping the mute setting.
+static void audio_start(void)
+{
+  uint32_t frames = audio_fill_table(audio_tone_hz());
+  cs43l22_play(buffer_audio, 2 * frames);
+  if (audio_muted)
+  {
+    // cs43l22_play un-mutes the codec, so we mute it again
+    cs43l22_mute();
+  }
+}
+
+// The pwm frequency changed: play the new sine. The length of the circular buffer
+// changes, so the DMA has to be restarted (cs43l22_stop stops it and cs43l22_play
+// starts it again).
+static void audio_update(void)
+{
+  cs43l22_stop();
+  audio_start();
 }
 
 /* USER CODE END 4 */
