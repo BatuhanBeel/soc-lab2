@@ -154,6 +154,7 @@ void handle_new_line();
 void handle_timer10();
 static void pwm_get_ticks(uint32_t *high, uint32_t *low);
 static void pwm_start(void);
+static void pwm_stop(void);
 static void change_freq(void);
 static void change_dut(void);
 void handle_button_press();
@@ -171,6 +172,8 @@ void go_to_standby();
 
 // Helper functions
 void init_codec_and_play();
+static void clear_isr_flag(uint8_t mask);
+static uint8_t take_isr_flag(uint8_t mask);
 
 /* USER CODE END PFP */
 
@@ -236,37 +239,36 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    // We check if that there are NO interrupts pending before going into sleep
+    // Block the interrupts while we check the flags. An interrupt that arrives now stays
+    // pending, so it wakes the WFI at once and the flag is never lost before the sleep.
+    __disable_irq();
     if (isr_flags == 0)
     {
       // Go to sleep, waiting for interrupt (WFI).
       HAL_PWR_EnterSLEEPMode(PWR_MAINREGULATOR_ON,PWR_SLEEPENTRY_WFI);
     }
+    // The pending callback runs here and sets its flag
+    __enable_irq();
 
-    // This is needed for the UART transmission
-    if (isr_flags & ISR_FLAG_RX)
+    // take_isr_flag reads and clears the flag in one step, with the interrupts blocked
+    if (take_isr_flag(ISR_FLAG_RX))
     {
-      isr_flags &= ~ISR_FLAG_RX;
       handle_new_line();
     }
-    if (isr_flags & ISR_FLAG_TIM10)
+    if (take_isr_flag(ISR_FLAG_TIM10))
     {
-      isr_flags &= ~ISR_FLAG_TIM10;
       handle_timer10();
     }
-    if (isr_flags & ISR_FLAG_TIM11)
+    if (take_isr_flag(ISR_FLAG_TIM11))
     {
-      isr_flags &= ~ISR_FLAG_TIM11;
       handle_timer11();
     }
-    if (isr_flags & ISR_FLAG_BTN_PRESS)
+    if (take_isr_flag(ISR_FLAG_BTN_PRESS))
     {
-      isr_flags &= ~ISR_FLAG_BTN_PRESS;
       handle_button_press();
     }
-    if (isr_flags & ISR_FLAG_BTN_RELEASE)
+    if (take_isr_flag(ISR_FLAG_BTN_RELEASE))
     {
-      isr_flags &= ~ISR_FLAG_BTN_RELEASE;
       handle_button_release();
     }
     /* USER CODE END WHILE */
@@ -359,9 +361,13 @@ void CDC_ReceiveCallBack(uint8_t *buf, uint32_t len)
 
     uint32_t processed = (line_feed + 1) - line_buffer;
 
-    // Signal the main that there is a new line ready to be checked
-    memcpy(line_ready_buffer, line_buffer, processed);
-    isr_flags |= ISR_FLAG_RX;
+    // Signal the main that there is a new line ready to be checked.
+    // An empty line (just Enter) is ignored.
+    if (line_buffer[0] != '\0')
+    {
+      memcpy(line_ready_buffer, line_buffer, processed);
+      isr_flags |= ISR_FLAG_RX;
+    }
 
     // Move leftover bytes to start
     line_len -= processed;
@@ -400,6 +406,7 @@ void handle_new_line()
   else if (memcmp(line_ready_buffer, COMMAND_LED_MAN, sizeof(COMMAND_LED_MAN)) == 0)
   {
     led_pwm_mode = 0;
+    pwm_stop();
     BSP_LED_Off(LED_BLUE);
     SEND_TEXT("LED_BLUE in manual mode (off)\r\n");
   }
@@ -407,13 +414,14 @@ void handle_new_line()
   {
     // ledon and ledoff only make sense in manual mode, so they switch to it
     led_pwm_mode = 0;
+    pwm_stop();
     BSP_LED_On(LED_BLUE);
     SEND_TEXT("LED_BLUE on (manual mode)\r\n");
   }
-
   else if (memcmp(line_ready_buffer, COMMAND_LED_OFF, sizeof(COMMAND_LED_OFF)) == 0)
   {
     led_pwm_mode = 0;
+    pwm_stop();
     BSP_LED_Off(LED_BLUE);
     SEND_TEXT("LED_BLUE off (manual mode)\r\n");
   }
@@ -480,8 +488,18 @@ static void pwm_start(void)
   __HAL_TIM_SET_COUNTER(&htim10, 0);
   // clear the update flag, otherwise we get an interrupt as soon as we enable it
   __HAL_TIM_CLEAR_FLAG(&htim10, TIM_FLAG_UPDATE);
-  isr_flags &= ~ISR_FLAG_TIM10;
+  clear_isr_flag(ISR_FLAG_TIM10);
   HAL_TIM_Base_Start_IT(&htim10);
+}
+
+/**
+* @brief Stop the pwm timer, so in manual mode it does not wake the cpu for nothing
+* @retval None
+*/
+static void pwm_stop(void)
+{
+  HAL_TIM_Base_Stop_IT(&htim10);
+  clear_isr_flag(ISR_FLAG_TIM10);
 }
 
 static void change_freq(void)
@@ -518,14 +536,17 @@ static void change_dut(void)
 */
 void handle_timer10()
 {
-  if(!led_pwm_mode) return;
+  if (!led_pwm_mode)
+  {
+    return;
+  }
 
   uint32_t high, low;
   pwm_get_ticks(&high, &low);
 
   pwm_phase_high = !pwm_phase_high;
 
-   if (pwm_phase_high)
+  if (pwm_phase_high)
   {
     BSP_LED_On(LED_BLUE);
     __HAL_TIM_SET_AUTORELOAD(&htim10, high - 1);
@@ -545,6 +566,27 @@ void init_codec_and_play()
   cs43l22_init();
   // the sine is made for the current pwm frequency
   audio_start();
+}
+
+// The callbacks set the flags and the main loop clears them. A clear is read, change and
+// write, so a callback in the middle would be overwritten. We block the interrupts for these
+// few instructions. Every interrupt has the same priority, so callbacks never interrupt each
+// other and they do not need this protection.
+static void clear_isr_flag(uint8_t mask)
+{
+  __disable_irq();
+  isr_flags &= ~mask;
+  __enable_irq();
+}
+
+// Same, but it also tells if the flag was set
+static uint8_t take_isr_flag(uint8_t mask)
+{
+  __disable_irq();
+  uint8_t was_set = isr_flags & mask;
+  isr_flags &= ~mask;
+  __enable_irq();
+  return was_set;
 }
 
 /**
@@ -596,8 +638,8 @@ void go_to_stop()
     pwm_start();
   }
 
-  // the press that woke the board up is not a command, so we drop it
-  isr_flags &= ~ISR_FLAG_BTN_PRESS;
+  // The press that woke the board up is not a command, so we drop it
+  clear_isr_flag(ISR_FLAG_BTN_PRESS);
 }
 
 /**
@@ -628,7 +670,7 @@ void go_to_standby()
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   if(htim->Instance == htim10.Instance) {
-    isr_flags |= ISR_FLAG_TIM10;  
+    isr_flags |= ISR_FLAG_TIM10;
   } else if (htim->Instance == htim11.Instance) {
     isr_flags |= ISR_FLAG_TIM11;
   }
@@ -740,7 +782,6 @@ static uint32_t audio_fill_table(uint32_t tone_hz)
 
   for (uint32_t k = 0; k < frames; k++)
   {
-
     int16_t sample = (int16_t)(AUDIO_AMPLITUDE * sin(2.0 * M_PI * k / frames));
     buffer_audio[2 * k] = sample;      // left
     buffer_audio[2 * k + 1] = sample;  // right
@@ -782,7 +823,7 @@ static void acc_enable(void)
 static void acc_disable(void)
 {
   HAL_TIM_Base_Stop_IT(&htim11);
-  isr_flags &= ~ISR_FLAG_TIM11;
+  clear_isr_flag(ISR_FLAG_TIM11);
   BSP_LED_Off(LED_ACC_X);
   BSP_LED_Off(LED_ACC_Y);
   BSP_LED_Off(LED_ACC_Z);
