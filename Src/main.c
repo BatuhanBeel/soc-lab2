@@ -54,8 +54,10 @@
 
 // BLUE LED blinking and it follows the pwm signal
 #define LED_BLUE LED6
- // Sends a string literal to the pc. sizeof counts the final '\0', so we remove it.
+// Sends a string literal to the pc. sizeof counts the final '\0', so we remove it.
 #define SEND_TEXT(msg)  CDC_Transmit_FS((uint8_t *)(msg), sizeof(msg) - 1)
+// number of elements of an array, calculated at compile time
+#define TABLE_SIZE(t)  (sizeof(t) / sizeof((t)[0]))
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -76,6 +78,7 @@ volatile uint8_t isr_flags = 0;
 
 // Commands that we will receive from the PC
 const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Change the frequency
+const uint8_t COMMAND_CHANGE_DUT[] = "changedut"; // Change the duty cycle
 const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
 const uint8_t COMMAND_LED_PWM[] = "ledpwm"; // LED blink follows the pwm
 const uint8_t COMMAND_LED_MAN[] = "ledman"; // LED blink is controlled by commands
@@ -85,6 +88,21 @@ const uint8_t COMMAND_LED_OFF[] = "ledoff"; // Turn the LED blink off
 // Buffer for command
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
 static uint8_t led_pwm_mode = 1; // 1: LED blink follows the pwm signal, 0: manual mode (commands and button)
+
+// Possible periods: 0.5 Hz, 1 Hz, 2 Hz (slow, medium, fast)
+static const uint32_t pwm_period_table[] = {20000, 10000, 5000};
+// Possible duty cycles
+static const uint8_t pwm_duty_table[] = {25, 50, 75};
+
+static uint8_t frequency_state_index = 1; // index in pwm_period_table, 1 = 10000 ticks = 1 Hz
+static uint8_t duty_state_index = 1; // index in pwm_duty_table, 1 = 50 %
+
+// pwm state. The period is in timer ticks of 0.1 ms (10000 ticks = 1 s = 1 Hz)
+static uint8_t pwm_phase_high = 0;         // 1 while the LED is on
+static uint32_t pwm_period_ticks = 10000;  // default 1 Hz
+static uint8_t pwm_duty_percent = 50;      // default 50 %
+
+
 
 // Audio buffer
 int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
@@ -98,6 +116,10 @@ void SystemClock_Config(void);
 // Interrupt handlers
 void handle_new_line();
 void handle_timer10();
+static void pwm_get_ticks(uint32_t *high, uint32_t *low);
+static void pwm_start(void);
+static void change_freq(void);
+static void change_dut(void);
 
 // Commands
 void go_to_stop();
@@ -151,7 +173,7 @@ int main(void)
   MX_TIM11_Init();
   /* USER CODE BEGIN 2 */
   BSP_LED_Init(LED_BLUE);
-  HAL_TIM_Base_Start_IT(&htim10);
+  pwm_start();
 
   /* USER CODE END 2 */
 
@@ -285,9 +307,12 @@ void handle_new_line()
 {
   if (memcmp(line_ready_buffer, COMMAND_CHANGE_FREQ, sizeof(COMMAND_CHANGE_FREQ)) == 0)
   {
-    // change_freq();
+    change_freq();
   }
-
+  else if (memcmp(line_ready_buffer, COMMAND_CHANGE_DUT, sizeof(COMMAND_CHANGE_DUT)) == 0)
+  {
+    change_dut();
+  }
   else if (memcmp(line_ready_buffer, COMMAND_STOP, sizeof(COMMAND_STOP)) == 0)
   {
     go_to_stop();
@@ -295,11 +320,13 @@ void handle_new_line()
   else if (memcmp(line_ready_buffer, COMMAND_LED_PWM, sizeof(COMMAND_LED_PWM)) == 0)
   {
     led_pwm_mode = 1;
+    pwm_start();
     SEND_TEXT("LED_BLUE in PWM mode\r\n");
   }
   else if (memcmp(line_ready_buffer, COMMAND_LED_MAN, sizeof(COMMAND_LED_MAN)) == 0)
   {
     led_pwm_mode = 0;
+    BSP_LED_Off(LED_BLUE);
     SEND_TEXT("LED_BLUE in manual mode (off)\r\n");
   }
   else if (memcmp(line_ready_buffer, COMMAND_LED_ON, sizeof(COMMAND_LED_ON)) == 0)
@@ -323,13 +350,89 @@ void handle_new_line()
   }
 }
 
+/**
+* @brief how long the high and the low part of the pwm last, in ticks
+* @retval None
+*/
+static void pwm_get_ticks(uint32_t *high, uint32_t *low)
+{
+  *high = (pwm_period_ticks * pwm_duty_percent) / 100;
+  *low = pwm_period_ticks - *high;
+}
+
+/**
+* @brief (Re)start the pwm: LED on, and timer 10 interrupts at the end of the high part.
+*        Every interrupt toggles the LED and loads the length of the next part in ARR,
+*        the ratio between the two parts is the duty cycle.
+* @retval None
+*/
+static void pwm_start(void)
+{
+  uint32_t high, low;
+  pwm_get_ticks(&high, &low);
+
+  HAL_TIM_Base_Stop_IT(&htim10);
+  pwm_phase_high = 1;
+  BSP_LED_On(LED_BLUE);
+  __HAL_TIM_SET_AUTORELOAD(&htim10, high -1);
+  __HAL_TIM_SET_COUNTER(&htim10, 0);
+  // clear the update flag, otherwise we get an interrupt as soon as we enable it
+  __HAL_TIM_CLEAR_FLAG(&htim10, TIM_FLAG_UPDATE);
+  isr_flags &= ~ISR_FLAG_TIM10;
+  HAL_TIM_Base_Start_IT(&htim10);
+}
+
+static void change_freq(void)
+{
+    // next value of the table, after the last one we go back to the first.
+    frequency_state_index = (frequency_state_index + 1) % TABLE_SIZE(pwm_period_table);
+    pwm_period_ticks = pwm_period_table[frequency_state_index];
+    
+    if (led_pwm_mode) 
+    {
+      pwm_start();
+    }
+    SEND_TEXT("PWM frequency changed\r\n");
+}
+
+static void change_dut(void)
+{
+    duty_state_index = (duty_state_index + 1) % TABLE_SIZE(pwm_duty_table);
+    pwm_duty_percent = pwm_duty_table[duty_state_index];
+
+    if (led_pwm_mode)
+    {
+      pwm_start();
+    }
+    SEND_TEXT("PWM duty cycle changed\r\n");
+}
+
 /** 
 * @brief Handle timer 10 elapsed, toggle the LED_BLUE
 * @retval None  
 */
 void handle_timer10()
 {
-  if(led_pwm_mode) BSP_LED_Toggle(LED_BLUE);
+  if(!led_pwm_mode) return;
+
+  uint32_t high, low;
+  pwm_get_ticks(&high, &low);
+
+  pwm_phase_high = !pwm_phase_high;
+
+   if (pwm_phase_high)
+  {
+    BSP_LED_On(LED_BLUE);
+    __HAL_TIM_SET_AUTORELOAD(&htim10, high - 1);
+  }
+  else
+  {
+    BSP_LED_Off(LED_BLUE);
+    __HAL_TIM_SET_AUTORELOAD(&htim10, low - 1);
+  }
+  // ARR is not preloaded, so the new value is used at once. We reset the counter so it
+  // is below the new ARR, if not it would count up to 65535 and overflow (6.5 s).
+  __HAL_TIM_SET_COUNTER(&htim10, 0);
 }
 
 void init_codec_and_play()
