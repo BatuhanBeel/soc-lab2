@@ -31,6 +31,7 @@
 #include "usbd_cdc_if.h"
 #include "cs43l22.h"
 #include "math.h"
+#include <stdlib.h>
 
 #include "stm32f4_discovery.h"
 #include "stm32f4_discovery_accelerometer.h"
@@ -59,6 +60,11 @@
 
 // BLUE LED blinking and it follows the pwm signal
 #define LED_BLUE LED6
+// accelerometer LEDs, each one shows the axis with the biggest value
+#define LED_ACC_X  LED4   // green
+#define LED_ACC_Y  LED5   // red
+#define LED_ACC_Z  LED3   // orange
+
 // Sends a string literal to the pc. sizeof counts the final '\0', so we remove it.
 #define SEND_TEXT(msg)  CDC_Transmit_FS((uint8_t *)(msg), sizeof(msg) - 1)
 // number of elements of an array, calculated at compile time
@@ -99,6 +105,8 @@ const uint8_t COMMAND_LED_OFF[] = "ledoff"; // Turn the LED blink off
 const uint8_t COMMAND_PWM_MAN[] = "pwmman"; // Set the pwm period with the user button
 const uint8_t COMMAND_MUTE[]    = "mute";   // Mute the audio
 const uint8_t COMMAND_UNMUTE[]  = "unmute"; // Un-mute the audio
+const uint8_t COMMAND_ACC_ON[]  = "accon";  // Enable the accelerometer
+const uint8_t COMMAND_ACC_OFF[] = "accoff"; // Disable the accelerometer
 
 // Buffer for command
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
@@ -131,7 +139,6 @@ static uint8_t pwmman_measuring = 0;  // button pressed, waiting for the release
 int16_t buffer_audio[2 * AUDIO_MAX_FRAMES];
 static uint8_t audio_muted = 0;
 
-
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -151,6 +158,9 @@ static uint32_t audio_tone_hz(void);
 static uint32_t audio_fill_table(uint32_t tone_hz);
 static void audio_start(void);
 static void audio_update(void);
+void handle_timer11();
+static void acc_enable(void);
+static void acc_disable(void);
 // Commands
 void go_to_stop();
 
@@ -203,6 +213,11 @@ int main(void)
   MX_TIM11_Init();
   /* USER CODE BEGIN 2 */
   BSP_LED_Init(LED_BLUE);
+  // the accelerometer LEDs, they start off
+  BSP_LED_Init(LED_ACC_X);
+  BSP_LED_Init(LED_ACC_Y);
+  BSP_LED_Init(LED_ACC_Z);
+
   pwm_start();
 
   // timer 2 is a free running 32 bit counter, we use it to timestamp the button edges
@@ -233,6 +248,11 @@ int main(void)
     {
       isr_flags &= ~ISR_FLAG_TIM10;
       handle_timer10();
+    }
+    if (isr_flags & ISR_FLAG_TIM11)
+    {
+      isr_flags &= ~ISR_FLAG_TIM11;
+      handle_timer11();
     }
     if (isr_flags & ISR_FLAG_BTN_PRESS)
     {
@@ -407,6 +427,14 @@ void handle_new_line()
     audio_muted = 0;
     cs43l22_unmute();
     SEND_TEXT("Audio un-muted\r\n");
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_ACC_ON, sizeof(COMMAND_ACC_ON)) == 0)
+  {
+    acc_enable();
+  }
+  else if (memcmp(line_ready_buffer, COMMAND_ACC_OFF, sizeof(COMMAND_ACC_OFF)) == 0)
+  {
+    acc_disable();
   }
   else
   {
@@ -685,6 +713,60 @@ static void audio_update(void)
 {
   cs43l22_stop();
   audio_start();
+}
+
+// Start reading the accelerometer every 10 ms with timer 11
+static void acc_enable(void)
+{
+  BSP_ACCELERO_Init();
+  HAL_TIM_Base_Start_IT(&htim11);
+  SEND_TEXT("Accelerometer enabled\r\n");
+}
+
+// Stop the readings (timer stopped) and turn all the accelerometer LEDs off
+static void acc_disable(void)
+{
+  HAL_TIM_Base_Stop_IT(&htim11);
+  isr_flags &= ~ISR_FLAG_TIM11;
+  BSP_LED_Off(LED_ACC_X);
+  BSP_LED_Off(LED_ACC_Y);
+  BSP_LED_Off(LED_ACC_Z);
+  SEND_TEXT("Accelerometer disabled\r\n");
+}
+
+// Timer 11 elapsed (every 10 ms): read the accelerometer and turn on the LED of the
+// axis with the biggest absolute value.
+void handle_timer11()
+{
+  int16_t xyz[3];
+  BSP_ACCELERO_GetXYZ(xyz);
+
+  int ax = abs(xyz[0]);
+  int ay = abs(xyz[1]);
+  int az = abs(xyz[2]);
+
+  BSP_LED_Off(LED_ACC_X);
+  BSP_LED_Off(LED_ACC_Y);
+  BSP_LED_Off(LED_ACC_Z);
+
+  // all zero: leave all the LEDs off
+  if (ax == 0 && ay == 0 && az == 0)
+  {
+    return;
+  }
+
+  if (ax >= ay && ax >= az)
+  {
+    BSP_LED_On(LED_ACC_X);
+  }
+  else if (ay >= az)
+  {
+    BSP_LED_On(LED_ACC_Y);
+  }
+  else
+  {
+    BSP_LED_On(LED_ACC_Z);
+  }
 }
 
 /* USER CODE END 4 */
