@@ -58,6 +58,11 @@
 #define SEND_TEXT(msg)  CDC_Transmit_FS((uint8_t *)(msg), sizeof(msg) - 1)
 // number of elements of an array, calculated at compile time
 #define TABLE_SIZE(t)  (sizeof(t) / sizeof((t)[0]))
+
+// pwm period limits in ticks of 0.1 ms
+#define PWM_PERIOD_MIN_TICKS   2000    // 0.2 s -> 5 Hz
+#define PWM_PERIOD_MAX_TICKS   50000   // 5 s -> 0.2 Hz
+#define BUTTON_DEBOUNCE_TICKS  200     // 20 ms, edges closer than this are bounce
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -71,6 +76,8 @@
 const uint8_t ISR_FLAG_RX    = 0x01;  // Received data
 const uint8_t ISR_FLAG_TIM10 = 0x02;  // Timer 10 Period elapsed
 const uint8_t ISR_FLAG_TIM11 = 0x04;  // Timer 11 Period elapsed
+const uint8_t ISR_FLAG_BTN_PRESS   = 0x08;  // User button pressed
+const uint8_t ISR_FLAG_BTN_RELEASE = 0x10;  // User button released
 
 // This is the only variable that we will modify both in the ISR and in the main loop
 // It has to be declared volatile to prevent the compiler from optimizing it out.
@@ -84,6 +91,7 @@ const uint8_t COMMAND_LED_PWM[] = "ledpwm"; // LED blink follows the pwm
 const uint8_t COMMAND_LED_MAN[] = "ledman"; // LED blink is controlled by commands
 const uint8_t COMMAND_LED_ON[]  = "ledon";  // Turn the LED blink on
 const uint8_t COMMAND_LED_OFF[] = "ledoff"; // Turn the LED blink off
+const uint8_t COMMAND_PWM_MAN[] = "pwmman"; // Set the pwm period with the user button
 
 // Buffer for command
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
@@ -102,7 +110,15 @@ static uint8_t pwm_phase_high = 0;         // 1 while the LED is on
 static uint32_t pwm_period_ticks = 10000;  // default 1 Hz
 static uint8_t pwm_duty_percent = 50;      // default 50 %
 
+// user button, written in the exti callback and read in the main loop
+static volatile uint8_t  btn_down = 0;         // 1 while the button is pressed
+static volatile uint32_t btn_last_edge = 0;    // timer 2 value at the last accepted edge
+static volatile uint32_t btn_press_stamp = 0;  // timer 2 value when it was pressed
+static volatile uint32_t btn_hold_ticks = 0;   // how long it was held, in ticks
 
+// state of the pwmman command (only used in the main loop)
+static uint8_t pwmman_waiting = 0;    // command received, waiting for the button
+static uint8_t pwmman_measuring = 0;  // button pressed, waiting for the release
 
 // Audio buffer
 int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
@@ -120,6 +136,8 @@ static void pwm_get_ticks(uint32_t *high, uint32_t *low);
 static void pwm_start(void);
 static void change_freq(void);
 static void change_dut(void);
+void handle_button_press();
+void handle_button_release();
 
 // Commands
 void go_to_stop();
@@ -175,6 +193,9 @@ int main(void)
   BSP_LED_Init(LED_BLUE);
   pwm_start();
 
+   // timer 2 is a free running 32 bit counter, we use it to timestamp the button edges
+  HAL_TIM_Base_Start(&htim2);
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -198,6 +219,16 @@ int main(void)
     {
       isr_flags &= ~ISR_FLAG_TIM10;
       handle_timer10();
+    }
+    if (isr_flags & ISR_FLAG_BTN_PRESS)
+    {
+      isr_flags &= ~ISR_FLAG_BTN_PRESS;
+      handle_button_press();
+    }
+    if (isr_flags & ISR_FLAG_BTN_RELEASE)
+    {
+      isr_flags &= ~ISR_FLAG_BTN_RELEASE;
+      handle_button_release();
     }
     /* USER CODE END WHILE */
 
@@ -343,6 +374,14 @@ void handle_new_line()
     BSP_LED_Off(LED_BLUE);
     SEND_TEXT("LED_BLUE off (manual mode)\r\n");
   }
+  else if (memcmp(line_ready_buffer, COMMAND_PWM_MAN, sizeof(COMMAND_PWM_MAN)) == 0)
+  {
+    // the time of the next button press becomes the pwm period,
+    // it is calculated in handle_button_release()
+    pwmman_waiting = 1;
+    pwmman_measuring = 0;
+    SEND_TEXT("Hold the user button, the time will be the PWM period\r\n");
+  }
   else
   {
     // If we receive an unknown command, we send an error message back to the PC
@@ -485,6 +524,91 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     isr_flags |= ISR_FLAG_TIM10;  
   } else if (htim->Instance == htim11.Instance) {
     isr_flags |= ISR_FLAG_TIM11;
+  }
+}
+
+// EXTI callback of the user button (PA0), called on both edges. The button is high
+// when pressed. We read timer 2 here and not in the main loop, so the measured time
+// does not depend on how busy the main loop is. Edges too close to the last accepted
+// one are contact bounce and are ignored.
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  if (GPIO_Pin != B1_Pin)
+  {
+    return;
+  }
+
+  uint32_t now = __HAL_TIM_GET_COUNTER(&htim2);
+  if ((uint32_t)(now - btn_last_edge) < BUTTON_DEBOUNCE_TICKS)
+  {
+    return;
+  }
+  btn_last_edge = now;
+
+  if (HAL_GPIO_ReadPin(B1_GPIO_Port, B1_Pin) == GPIO_PIN_SET)
+  {
+    // pressed
+    if (!btn_down)
+    {
+      btn_down = 1;
+      btn_press_stamp = now;
+      isr_flags |= ISR_FLAG_BTN_PRESS;
+    }
+  }
+  else
+  {
+    // released
+    if (btn_down)
+    {
+      btn_down = 0;
+      btn_hold_ticks = now - btn_press_stamp;
+      isr_flags |= ISR_FLAG_BTN_RELEASE;
+    }
+  }
+}
+
+// The user button was pressed
+void handle_button_press()
+{
+  if (pwmman_waiting)
+  {
+    // the time was already saved in the exti callback
+    pwmman_measuring = 1;
+  }
+  else if (!led_pwm_mode)
+  {
+    // in manual mode the button toggles the blink LED
+    BSP_LED_Toggle(LED_BLUE);
+  }
+}
+
+// The user button was released. If pwmman was requested, the time it was held
+// is the new pwm period.
+void handle_button_release()
+{
+  if (pwmman_waiting && pwmman_measuring)
+  {
+    uint32_t period = btn_hold_ticks;
+
+    // keep the pwm in a range that makes sense
+    if (period < PWM_PERIOD_MIN_TICKS)
+    {
+      period = PWM_PERIOD_MIN_TICKS;
+    }
+    if (period > PWM_PERIOD_MAX_TICKS)
+    {
+      period = PWM_PERIOD_MAX_TICKS;
+    }
+
+    pwmman_waiting = 0;
+    pwmman_measuring = 0;
+
+    pwm_period_ticks = period;
+    if (led_pwm_mode)
+    {
+      pwm_start();
+    }
+    SEND_TEXT("PWM period set from the button\r\n");
   }
 }
 
