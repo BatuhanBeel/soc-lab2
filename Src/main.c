@@ -98,6 +98,7 @@ volatile uint8_t isr_flags = 0;
 const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Change the frequency
 const uint8_t COMMAND_CHANGE_DUT[] = "changedut"; // Change the duty cycle
 const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
+const uint8_t COMMAND_STANDBY[] = "standby"; // Go to standby mode
 const uint8_t COMMAND_LED_PWM[] = "ledpwm"; // LED blink follows the pwm
 const uint8_t COMMAND_LED_MAN[] = "ledman"; // LED blink is controlled by commands
 const uint8_t COMMAND_LED_ON[]  = "ledon";  // Turn the LED blink on
@@ -139,6 +140,9 @@ static uint8_t pwmman_measuring = 0;  // button pressed, waiting for the release
 int16_t buffer_audio[2 * AUDIO_MAX_FRAMES];
 static uint8_t audio_muted = 0;
 
+// usb handle, it is defined in usb_device.c
+extern USBD_HandleTypeDef hUsbDeviceFS;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -163,6 +167,7 @@ static void acc_enable(void);
 static void acc_disable(void);
 // Commands
 void go_to_stop();
+void go_to_standby();
 
 // Helper functions
 void init_codec_and_play();
@@ -382,6 +387,10 @@ void handle_new_line()
   {
     go_to_stop();
   }
+  else if (memcmp(line_ready_buffer, COMMAND_STANDBY, sizeof(COMMAND_STANDBY)) == 0)
+  {
+    go_to_standby();
+  }
   else if (memcmp(line_ready_buffer, COMMAND_LED_PWM, sizeof(COMMAND_LED_PWM)) == 0)
   {
     led_pwm_mode = 1;
@@ -544,12 +553,21 @@ void init_codec_and_play()
 */
 void go_to_stop()
 {
-  // TODO: Make sure all user LEDS are off
+  // Gpio pins keep their state in stop mode, a LED left on would waste current
+  BSP_LED_Off(LED_BLUE);
+  BSP_LED_Off(LED_ACC_X);
+  BSP_LED_Off(LED_ACC_Y);
+  BSP_LED_Off(LED_ACC_Z);
+
   // To avoid noise during stop mode
   cs43l22_stop();
 
   // Required otherwise the audio wont work after wakeup
   HAL_I2S_DeInit(&hi2s3);
+
+  // The 48 MHz usb clock stops in stop mode and the usb connection does not survive it.
+  // We switch usb off here and start it again after wake up.
+  USBD_DeInit(&hUsbDeviceFS);
 
   // We disable the systick interrupt before going to stop (1ms tick)
   // Otherwise we would be woken up every 1ms
@@ -564,10 +582,47 @@ void go_to_stop()
   SystemClock_Config();
   HAL_ResumeTick();
 
+  // Start usb again, it needs the system clock that was restored above
+  MX_USB_DEVICE_Init();
+
   // Required otherwise the audio wont work after wakeup
   MX_I2S3_Init();
 
   init_codec_and_play();
+
+  // Timer 10 was frozen while the LED was off, so start the pwm again
+  if (led_pwm_mode)
+  {
+    pwm_start();
+  }
+
+  // the press that woke the board up is not a command, so we drop it
+  isr_flags &= ~ISR_FLAG_BTN_PRESS;
+}
+
+/**
+* @brief Go to standby mode. The ram and the registers are lost, only the reset button
+*        wakes the board and the program starts again from the beginning.
+* @retval None
+*/
+void go_to_standby()
+{
+  // A pending timer interrupt would make the WFI return without going to sleep
+  HAL_TIM_Base_Stop_IT(&htim10);
+  HAL_TIM_Base_Stop_IT(&htim11);
+
+  // To avoid noise from the codec, it is a separate chip and keeps running
+  cs43l22_stop();
+
+  // The 1 ms tick interrupt could also cancel the sleep
+  HAL_SuspendTick();
+
+  // Clear the wake up flag before entering standby
+  __HAL_PWR_CLEAR_FLAG(PWR_FLAG_WU);
+
+  HAL_PWR_EnterSTANDBYMode();
+
+  // Never reached: after standby the board restarts with a reset
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
